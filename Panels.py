@@ -1,6 +1,6 @@
-import bpy, json
-from bpy.props import EnumProperty, BoolProperty, StringProperty, FloatVectorProperty, StringProperty, CollectionProperty, IntProperty, FloatProperty
-from bpy.types import (Panel, Collection, PropertyGroup)
+import bpy
+from bpy.props import EnumProperty, BoolProperty, StringProperty, FloatVectorProperty
+from bpy.types import Panel, PropertyGroup
 
 class Panel_Main(Panel):
     bl_space_type = "VIEW_3D"
@@ -16,7 +16,7 @@ class Panel_Main(Panel):
     def draw(self, context):
         layout = self.layout
         scene = context.scene
-        colprop = bpy.context.scene.col_prop
+        colprop = context.scene.col_prop
 
         obj = context.object
         row = layout.row()
@@ -46,7 +46,7 @@ class Panel_Armature(Panel):
     def draw(self, context):
         layout = self.layout
         scene = context.scene
-        colprop = bpy.context.scene.col_prop
+        colprop = context.scene.col_prop
 
         obj = context.object
         row = layout.row()
@@ -77,7 +77,7 @@ class Panel_Material(Panel):
     def draw(self, context):
         layout = self.layout
         scene = context.scene
-        colprop = bpy.context.scene.col_prop
+        colprop = context.scene.col_prop
 
         obj = context.object
 
@@ -86,11 +86,12 @@ class Panel_Material(Panel):
         row.prop(colprop, 'AutoMatID')
 
         row = layout.row()
-        if colprop.AutoMatID == True:
-            if obj.type == 'MESH' and obj.xfbin_mesh_data is not None and len(obj.xfbin_mesh_data.materials.keys()) > 0:
-                row.label(text= f"Main Material ID = {obj.xfbin_mesh_data.materials[0]['material_id']}")
+        if colprop.AutoMatID:
+            materials = getattr(getattr(obj, 'xfbin_mesh_data', None), 'materials', ())
+            if obj is not None and obj.type == 'MESH' and materials:
+                row.label(text=f"Main Material ID = {materials[0].material_id}")
             else:
-                row.label(text= 'No Data')
+                row.label(text='No Data')
         else:
             row.prop(colprop, 'Old_Material_ID')
         
@@ -115,7 +116,7 @@ class Panel_Swap(Panel):
     def draw(self, context):
         layout = self.layout
         scene = context.scene
-        colprop = bpy.context.scene.col_prop
+        colprop = context.scene.col_prop
 
         obj = context.object
 
@@ -169,7 +170,7 @@ class Panel_misc(Panel):
     def draw(self, context):
         layout = self.layout
         scene = context.scene
-        colprop = bpy.context.scene.col_prop
+        colprop = context.scene.col_prop
 
         obj = context.object
         row = layout.row()
@@ -207,7 +208,7 @@ class Panel_dict(Panel):
     def draw(self, context):
         layout = self.layout
         scene = context.scene
-        colprop = bpy.context.scene.col_prop
+        colprop = context.scene.col_prop
          
         row = layout.row()
         col = row.column_flow(columns=2, align=True)
@@ -289,8 +290,8 @@ class RetargetPanel(Panel):
     def draw(self, context):
         layout = self.layout
         scene = context.scene
-        colprop = bpy.context.scene.col_prop
-        reprop = bpy.context.scene.retarget_prop
+        colprop = context.scene.col_prop
+        reprop = context.scene.retarget_prop
 
         obj = context.object
         row = layout.row()
@@ -313,29 +314,18 @@ class RetargetPanel(Panel):
 
 class ColProperty(PropertyGroup):
 
-    def collection_list(self, context):
-        
-        items = []
-        
-        for collection in bpy.data.collections:
-            ColName = (collection.name, collection.name, "")
-            items.append(ColName)   
-        return items 
-    
-
+    # Blender keeps references to the strings returned by dynamic enum callbacks.
+    _enum_strings = {}
 
     def armature_list(self, context):
-        
-        colprop = bpy.context.scene.col_prop
-
-        collection = bpy.data.collections.get(colprop.collections)
-        
-        if collection:
-            return [(ob.name, ob.name, "") for ob in collection.objects if ob.type == 'ARMATURE']
-        else:
-            return []        
-        
-    
+        collection = bpy.data.collections.get(self.collections)
+        if collection is None:
+            return []
+        names = [
+            self._enum_strings.setdefault(obj.name, obj.name)
+            for obj in collection.objects if obj.type == 'ARMATURE'
+        ]
+        return [(name, name, "") for name in names]
 
     collections: StringProperty(
     name='Collection',
