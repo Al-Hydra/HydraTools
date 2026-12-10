@@ -1,48 +1,97 @@
-import collections
-import bpy, json, os
-from bpy.props import EnumProperty, BoolProperty, StringProperty, FloatVectorProperty
-from bpy.types import (Operator)
-from bpy_extras.io_utils import ImportHelper, ExportHelper
-from rna_prop_ui import PropertyPanel
-from os import listdir
-from os.path import isfile, join
+import json
+import re
+
+import bpy
+from bpy.props import StringProperty
+from bpy.types import Operator
+from bpy_extras.io_utils import ExportHelper, ImportHelper
+
+
+def selected_collection(context):
+    return bpy.data.collections.get(context.scene.col_prop.collections)
+
+
+def selected_armature(context):
+    collection = selected_collection(context)
+    if collection is not None:
+        return collection.objects.get(context.scene.col_prop.armatures or "")
+    return None
+
+
+def add_color_layer(mesh):
+    return mesh.color_attributes.new(name='Colors', type='BYTE_COLOR', domain='CORNER')
+
+
 class RemoveLOD(bpy.types.Operator):
     bl_idname = "object.remove_lod"
     bl_label = "Remove LOD"
-    bl_description = ("This button will remove LOD meshes and adjust the necessary values")
+    bl_description = "Remove LOD meshes and blur and shadow groups that contain them"
     
     @classmethod
     def poll(cls, context):
-        if bpy.context.mode == 'OBJECT' and bpy.context.scene.col_prop.collections != "":
-            return True
-        else:
-            return False
+        return context.mode == 'OBJECT' and selected_collection(context) is not None
         
     def execute(self, context):
         
-        colprop = bpy.context.scene.col_prop
-        collection = bpy.data.collections[colprop.collections]
-        armature_obj = bpy.data.objects[colprop.armatures]
-            
-        lod = {"_lod1", "_lod2", "lod01", "_LOD1", "_LOD2",
-        "_shadow", "_blur0 shadow", "_blur0 shadow01"}
+        collection = selected_collection(context)
+        armature_obj = selected_armature(context)
+        clump = getattr(armature_obj, 'xfbin_clump_data', None)
+        if clump is None:
+            self.report({'WARNING'}, "Select an XFBIN armature")
+            return {'CANCELLED'}
 
-        #delete any mesh that contains any of the strings in the list above
+        lod = ("_lod1", "_lod2", "lod01")
+
+        # A NUD model can be an empty that parents several submeshes.
+        remove = set()
         for obj in collection.objects:
-            if any(x in obj.name for x in lod):
-                bpy.data.objects.remove(obj)
-            
-        #set LOD levels to 1
-        armature_obj.xfbin_clump_data.coord_flag0 = 1
-        armature_obj.xfbin_clump_data.coord_flag1 = 1
+            if obj.type in {'MESH', 'EMPTY'} and any(marker in obj.name.lower() for marker in lod):
+                remove.add(obj)
+                if obj.type == 'EMPTY':
+                    remove.update(child for child in obj.children_recursive if child.name in collection.objects)
+        # Match groups before deleting objects so their pointers are still valid.
+        base_names = {model.value for model in clump.model_groups[0].models} if clump.model_groups else set()
+        extra_names = set()
+        extra_groups = getattr(clump, 'extra_groups', None)
+        if extra_groups is not None:
+            removed_names = {obj.name for obj in remove}
+            for index in reversed(range(len(extra_groups))):
+                group = extra_groups[index]
+                model_names = set()
+                for model in group.models:
+                    pointer = 'object' if hasattr(model, 'object') else 'empty'
+                    obj = getattr(model, pointer, None)
+                    if obj in remove or model.value in removed_names:
+                        break
+                    model_names.add(obj.name if obj is not None else model.value)
+                else:
+                    extra_names.update(model_names)
+                    continue
+
+                extra_groups.remove(index)
+                if clump.extra_group_index >= index:
+                    clump.extra_group_index = min(clump.extra_group_index, len(extra_groups)) - 1
+
+        for obj in remove:
+            bpy.data.objects.remove(obj, do_unlink=True)
+
+        clump.coord_flag0 = 1
+        clump.coord_flag1 = 1
 
         #Clear model groups then add 1 model group with the correct settings
-        armature_obj.xfbin_clump_data.model_groups.clear()
-        g = armature_obj.xfbin_clump_data.model_groups.add()
+        clump.model_groups.clear()
+        clump.models.clear()
+        g = clump.model_groups.add()
         g.name = 'Group'
         for child in armature_obj.children:
-            gm = g.models.add()
-            gm.object = child
+            entries = [clump.models.add()]
+            if child.name not in extra_names or child.name in base_names:
+                entries.append(g.models.add())
+            for model in entries:
+                if hasattr(model, 'object'):
+                    model.object = child
+                else:
+                    model.empty = child
 
         return {'FINISHED'}
 
@@ -55,20 +104,13 @@ class AddVertColors(Operator):
     
     @classmethod
     def poll(cls, context):
-        if bpy.context.mode == 'OBJECT' and bpy.context.scene.col_prop.collections != "":
-            return True
-        else:
-            return False
+        return context.mode == 'OBJECT' and selected_collection(context) is not None
         
     def execute(self, context):
         
-        collections = bpy.data.collections
-        colprop = bpy.context.scene.col_prop
-        for obj in collections[colprop.collections].objects:
-            if obj.type == 'MESH' and len(obj.data.vertex_colors) == 0:
-                    obj.data.vertex_colors.new('Colors')
-            else:
-                self.report({'INFO'}, f'{obj.name} Has at least 1 vertex colors layer')
+        for obj in selected_collection(context).objects:
+            if obj.type == 'MESH' and not obj.data.color_attributes:
+                add_color_layer(obj.data)
         return {'FINISHED'}
 
 class RemoveVertColors(Operator):
@@ -79,20 +121,15 @@ class RemoveVertColors(Operator):
     
     @classmethod
     def poll(cls, context):
-        if bpy.context.mode == 'OBJECT' and bpy.context.scene.col_prop.collections != "":
-            return True
-        else:
-            return False
+        return context.mode == 'OBJECT' and selected_collection(context) is not None
         
     def execute(self, context):
         
-        collections = bpy.data.collections
-        colprop = bpy.context.scene.col_prop
-        for obj in collections[colprop.collections].objects:
-            if (obj.type == 'MESH'):
-                for vc in obj.data.vertex_colors:
-                    obj.data.vertex_colors.remove(vc)  
-                    self.report({'INFO'}, f'Vertex Colors layers in {obj.name} are removed')
+        for obj in selected_collection(context).objects:
+            if obj.type == 'MESH':
+                attributes = obj.data.color_attributes
+                for attribute in list(attributes):
+                    attributes.remove(attribute)
         return {'FINISHED'}
 
 class PaintVertexColors(Operator):
@@ -104,25 +141,20 @@ class PaintVertexColors(Operator):
     
     @classmethod
     def poll(cls, context):
-        if bpy.context.mode == 'OBJECT' and bpy.context.scene.col_prop.collections != "":
-            return True
-        else:
-            return False
+        return context.mode == 'OBJECT' and selected_collection(context) is not None
         
     def execute(self, context):
         
-        collections = bpy.data.collections
-        colprop = bpy.context.scene.col_prop
-        bpy.ops.object.select_all(action='DESELECT')
-        
-        for obj in collections[colprop.collections].objects:
-            if (obj.type == 'MESH') and obj.data.vertex_colors[0]:
-                for vc in obj.data.vertex_colors[0].data:
-                    color = colprop.VertColorPick
-                    vc.color[0] = color[0]
-                    vc.color[1] = color[1]
-                    vc.color[2] = color[2]
-                    vc.color[3] = 1
+        color = (*context.scene.col_prop.VertColorPick, 1.0)
+        for obj in selected_collection(context).objects:
+            if obj.type != 'MESH':
+                continue
+            attributes = obj.data.color_attributes
+            attribute = attributes.active_color
+            if attribute is None:
+                attribute = attributes[0] if attributes else add_color_layer(obj.data)
+            for value in attribute.data:
+                value.color_srgb = color
             
         return {'FINISHED'}        
 
@@ -135,10 +167,7 @@ class ApplyRestPose(Operator):
     
     @classmethod
     def poll(cls, context):
-        if bpy.context.mode == 'OBJECT' and bpy.context.scene.col_prop.armatures != "":
-            return True
-        else:
-            return False
+        return context.mode == 'OBJECT' and selected_armature(context) is not None
         
     def execute(self, context):
         
@@ -152,7 +181,7 @@ class ApplyRestPose(Operator):
                 mod = obj.modifiers.new(type='ARMATURE', name='ArmatureToApply')
                 mod.object = bpy.data.objects[colprop.armatures]
                 context.view_layer.objects.active = obj
-                bpy.ops.object.modifier_apply( modifier = "ArmatureToApply" )
+                bpy.ops.object.modifier_apply(modifier=mod.name)
 
         bpy.ops.object.select_all(action='DESELECT')
         bpy.context.view_layer.objects.active = bpy.data.objects[colprop.armatures]
@@ -171,16 +200,13 @@ class RemoveCharCode(Operator):
     
     @classmethod
     def poll(cls, context):
-        if bpy.context.mode == 'OBJECT' and bpy.context.scene.col_prop.armatures != "":
-            return True
-        else:
-            return False
+        return context.mode == 'OBJECT' and selected_armature(context) is not None
     
         
     def execute(self, context):
         colprop = bpy.context.scene.col_prop
         a_object = bpy.data.objects[colprop.armatures]
-        armature = bpy.data.armatures[colprop.armatures]
+        armature = bpy.data.objects[colprop.armatures].data
         ab = bpy.data.objects[colprop.armatures].data.bones
         if len(armature.bones) < 2:
             return {"FINISHED"}
@@ -225,13 +251,9 @@ class RenameBones(Operator, ImportHelper):
 
     @classmethod
     def poll(cls, context):
-        if bpy.context.mode == 'OBJECT' and bpy.context.scene.col_prop.armatures != "":
-            return True
-        else:
-            return False
+        return context.mode == 'OBJECT' and selected_armature(context) is not None
         
     def execute(self, context):
-        filename, extension = os.path.splitext(self.filepath)
         with open(self.filepath,'r') as dictionary: 
             bone_dict = json.load(dictionary)
         colprop = bpy.context.scene.col_prop
@@ -250,17 +272,15 @@ class AddCharCode(Operator):
     
     @classmethod
     def poll(cls, context):
-        if bpy.context.mode == 'OBJECT' and bpy.context.scene.col_prop.armatures != "":
-            return True
-        else:
-            return False
+        return context.mode == 'OBJECT' and selected_armature(context) is not None
         
     def execute(self, context):
         colprop = bpy.context.scene.col_prop
         a_object = bpy.data.objects[colprop.armatures]
-        armature = bpy.data.armatures[colprop.armatures]
+        armature = bpy.data.objects[colprop.armatures].data
         ab = bpy.data.objects[colprop.armatures].data.bones
-        clumpdata = a_object.xfbin_clump_data
+        if len(ab) < 2:
+            return {'FINISHED'}
         char_id = a_object.data.bones[1].name
         nl = len(armature.bones[1].name)
         nc = len(armature.bones[1].name[:-4])
@@ -271,9 +291,6 @@ class AddCharCode(Operator):
         'udeanmr01', 'udeanmr02', 'udeanmr03', 'udeanmr04', 'udeanmr',
         'udeanml01', 'udeanml02', 'udeanml03', 'udeanml04', 'udeanml']  
         #filtered_bones = [filter_char_id + x for x in filtered_bones]
-        if ab[0].name[0:nl] == char_id and ab[0].name not in filtered_bones:
-            self.report({'WARNING'}, "You need to remove the character ID first!")
-
         for bone in a_object.data.bones:
             filtered_bone = [x for x in filtered_bones if x in bone.name]
 
@@ -297,10 +314,7 @@ class Blend_Mode_Opaque(Operator):
     
     @classmethod
     def poll(cls, context):
-        if bpy.context.mode == 'OBJECT' and bpy.context.scene.col_prop.collections != "":
-            return True
-        else:
-            return False
+        return context.mode == 'OBJECT' and selected_collection(context) is not None
         
     def execute(self, context):
         
@@ -325,10 +339,7 @@ class StormIK(Operator):
     
     @classmethod
     def poll(cls, context):
-        if bpy.context.mode == 'OBJECT' and bpy.context.scene.col_prop.armatures != "":
-            return True
-        else:
-            return False
+        return context.mode == 'OBJECT' and selected_armature(context) is not None
         
     def execute(self, context):
         
@@ -352,15 +363,36 @@ class StormIK(Operator):
             armature_data.name = armature.name
 
 
-        editbone = bpy.data.armatures[colprop.armatures].edit_bones
+        if 'Spine IK' in armature_data.bones:
+            self.report({'WARNING'}, "This armature already has Storm IK controls")
+            return {'CANCELLED'}
+
+        if len(armature_data.bones) < 2:
+            self.report({'WARNING'}, "Select a Storm armature with a character ID bone")
+            return {'CANCELLED'}
+        prefix = armature_data.bones[1].name + ' '
+        available = {bone.name.removeprefix(prefix) for bone in armature_data.bones}
+        required = {'head', 'pelvis', 'spine', 'spine1'}
+        limb_bones = (
+            'calf', 'clavicle', 'foot', 'forearm', 'hand', 'thigh',
+            'finger01', 'finger02', 'finger1', 'finger11', 'finger12',
+            'finger2', 'finger21', 'finger22', 'finger3', 'finger31', 'finger32',
+            'finger4', 'finger41', 'finger42', 'arm bone02', 'arm bone03',
+            'arm bone04', 'arm bone05', 'arm bone06',
+        )
+        required.update(f'{side} {bone}' for side in ('l', 'r') for bone in limb_bones)
+        missing = required - available
+        if missing:
+            self.report({'WARNING'}, f"Missing Storm IK bones: {', '.join(sorted(missing))}")
+            return {'CANCELLED'}
 
         bpy.ops.object.remove_char_code()
         bpy.context.view_layer.objects.active = bpy.data.objects[colprop.armatures]
-        if bpy.context.mode != 'EDIT_ARMATURE':
-            bpy.ops.object.editmode_toggle()
+        bpy.ops.object.mode_set(mode='EDIT')
+        editbone = armature_data.edit_bones
 
         for b in bones:
-            if b in editbone:
+            if b in editbone and editbone[b].parent:
                 editbone[b].parent.tail = editbone[b].head
                 editbone[b].use_connect = True
                 print(f"Connected ({b}) bone")
@@ -836,7 +868,7 @@ class StormIK(Operator):
         #Spine
         spine_const = posebone['spine'].constraints.new('COPY_ROTATION')
         spine_const.target = bpy.data.objects[colprop.armatures]
-        spine_const.subtarget = 'spine1'
+        spine_const.subtarget = 'Spine IK'
         spine_const.use_x = False
         spine_const.use_y = False
         spine_const.use_z = True
@@ -852,10 +884,7 @@ class FixNames(Operator):
     
     @classmethod
     def poll(cls, context):
-        if bpy.context.mode == 'OBJECT' and bpy.context.scene.col_prop.collections != "":
-            return True
-        else:
-            return False
+        return context.mode == 'OBJECT' and selected_collection(context) is not None
 
     def execute(self, context):
         colprop = bpy.context.scene.col_prop
@@ -893,10 +922,7 @@ class ArmatureModifier(Operator):
     
     @classmethod
     def poll(cls, context):
-        if bpy.context.mode == 'OBJECT' and bpy.context.scene.col_prop.armatures != "":
-            return True
-        else:
-            return False
+        return context.mode == 'OBJECT' and selected_armature(context) is not None
         
     def execute(self, context):
         colprop = bpy.context.scene.col_prop
@@ -920,170 +946,116 @@ class Swap_Character_Code(Operator):
     
     @classmethod
     def poll(cls, context):
-        if bpy.context.mode == 'OBJECT' and bpy.context.scene.col_prop.armatures != "":
-            return True
-        else:
-            return False
+        return context.mode == 'OBJECT' and selected_armature(context) is not None
         
     def execute(self, context):
-        colprop = bpy.context.scene.col_prop
-        collection = bpy.data.collections[colprop.collections]
-        armature = bpy.data.armatures[colprop.armatures]
-        armature_obj = bpy.data.objects[colprop.armatures]
+        settings = context.scene.col_prop
+        collection = selected_collection(context)
+        obj = selected_armature(context)
+        clump = getattr(obj, 'xfbin_clump_data', None)
+        if clump is None or len(obj.data.bones) < 2:
+            self.report({'WARNING'}, "Select an XFBIN armature with a character ID bone")
+            return {'CANCELLED'}
 
-        #delete .001, .002 etc... to ensure no errors happen
         bpy.ops.object.fix_names()
+        bones = obj.data.bones
+        old_id = bones[1].name
+        short_code, long_code = old_id[:-4], old_id[:-2]
+        new_id = settings.CharacterCode + settings.ModelID
 
-        #change objects names
-        nl = len(armature.bones[1].name) #code00t0 = 8
-        nc = len(armature.bones[1].name[:-4]) #code = 4
-        nc2 = len(armature.bones[1].name[:-2]) #code00 = 6
-        clumpdata = armature_obj.xfbin_clump_data
-        for o in collection.objects:
-            
-            #Armature object
-            if o.name[:nc2] == armature.bones[1].name[:-2] and o.name.endswith('[C]'):
-                o.name = colprop['CharacterCode'] + o.name[nc2:]
-            elif o.name[:nc] == armature.bones[1].name[:-4] and o.name.endswith('[C]'):
-                o.name = colprop['CharacterCode'] + o.name[nc:]
-            
-            #asianmel, asianmer etc... these meshes usually match chunk path code
-            if len(o.name.split('_')[0]) == len(clumpdata.path.split('\\')[-3]):
-                o.name = colprop['PathCode'] + o.name[len(clumpdata.path.split('\\')[-3]):]
-            
-            #All other objects
-            if o.name[:nl] == armature.bones[1].name:
-                o.name = colprop['CharacterCode'] + colprop['ModelID'] + o.name[nl:]
-            
-            
-            '''if o.name[:nc2] == armature.bones[1].name[:-2]:
-                o.name = colprop['CharacterCode'] + colprop['ModelID'][:2] + o.name[nc2:]
-            elif o.name[:nl] == armature.bones[1].name:
-                o.name = colprop['CharacterCode'] + colprop['ModelID'] + o.name[nl:]'''
-            '''elif o.name[:nc] == armature.bones[1].name[:-4]:
-            o.name = colprop['PathCode'] + o.name[nc:]'''
+        def rename_code(name):
+            for prefix in (long_code, short_code):
+                if prefix and name.startswith(prefix):
+                    return settings.CharacterCode + name[len(prefix):]
+            return name
 
-        #make sure that armature name = armature object name
-            b = []
-            if o.type == 'ARMATURE':
-                b.append(o)
-            for c in b:
-                c.data.name = c.name
+        def chunk_path(path, name):
+            separator = chr(92) if chr(92) in path else '/'
+            parts = path.split(separator)
+            if len(parts) >= 3:
+                parts[-3] = settings.PathCode
+            parts[-1] = name
+            return separator.join(parts)
 
-        #change texture chunks names
-        tex = collection.objects[f'#XFBIN Textures [{collection.name}]'].xfbin_texture_chunks_data.texture_chunks
-        if colprop.TexMat == True:
-            for t in tex:
-                print(t.texture_name)
-                if t.texture_name[:nc2] == armature.bones[1].name[:-2]:
-                    t.texture_name = colprop['CharacterCode'] + t.texture_name[nc2:]
-                elif t.texture_name[:nc] == armature.bones[1].name[:-4]:
-                    t.texture_name = colprop['CharacterCode'] + t.texture_name[nc:]
-                else:
-                    print(f"{t.texture_name} doesn't start with {armature.bones[1].name[:-4]}")
-                
-                #Determine Code and object locations in texture path
-                code = t.path.split('/')[-3]
-                pathob = t.path.split('/')[-1]
+        path_parts = clump.path.replace(chr(92), '/').split('/')
+        old_path_code = path_parts[-3] if len(path_parts) >= 3 else ''
+        texture_object = collection.objects.get(f'#XFBIN Textures [{collection.name}]')
+        for member in collection.objects:
+            if member.type == 'ARMATURE' and member.name.endswith('[C]'):
+                member.name = rename_code(member.name)
+            elif member.name.startswith(old_id):
+                member.name = new_id + member.name[len(old_id):]
+            elif old_path_code and member.name.split('_')[0] == old_path_code:
+                member.name = settings.PathCode + member.name[len(old_path_code):]
+            if member.type == 'ARMATURE':
+                member.data.name = member.name
 
-                #Change texture path code
-                xfclump = armature_obj.xfbin_clump_data
-                code = t.path.split('/')[-3]
-                newcode = colprop['PathCode']
-                t.path = t.path.replace(code, newcode)
-
-                #Change clump path object
-                pathob = t.path.split('/')[-1]
-                newpathob = t.texture_name + pathob[-4:]
-                t.path = t.path.replace(pathob, newpathob)
-
-        #remove and add models and model groups
-        armature_obj.xfbin_clump_data.models.clear()
-        armature_obj.xfbin_clump_data.model_groups.clear()
-        g = armature_obj.xfbin_clump_data.model_groups.add()
-        g.name = 'Group'
-        g.unk = '7F 7F FF FF'
-        for child in armature_obj.children:
-            m = armature_obj.xfbin_clump_data.models.add()
-            #m.value = child.name
-            m.empty = child
-            gm = g.models.add()
-            #gm.name = child.name
-            gm.empty = child
+        clump.models.clear()
+        clump.model_groups.clear()
+        group = clump.model_groups.add()
+        group.name = 'Group'
+        if isinstance(getattr(group, 'unk', None), str):
+            group.unk = '7F 7F FF FF'
+        for child in obj.children:
+            clump.models.add().empty = child
+            group.models.add().empty = child
             child.xfbin_nud_data.mesh_bone = child.name
 
-        #Change clump path code
-        xfclump = armature_obj.xfbin_clump_data
-        code = xfclump.path.split('\\')[-3]
-        newcode = colprop['PathCode']
-        xfclump.path = xfclump.path.replace(code, newcode)
+        old_filename = path_parts[-1]
+        clump.path = chunk_path(clump.path, settings.CharacterCode + old_filename[-8:])
+        if settings.TexMat:
+            legacy_materials = getattr(clump, 'materials', None)
+            texture_data = getattr(texture_object, 'xfbin_texture_chunks_data', None)
+            if texture_data:
+                for texture in texture_data.texture_chunks:
+                    texture.texture_name = rename_code(texture.texture_name)
+                    texture.path = chunk_path(texture.path, texture.texture_name + texture.path[-4:])
 
-        #Change clump path object
-        pathob = xfclump.path.split('\\')[-1]
-        newpathob = colprop['CharacterCode'] + pathob[-8:]
-        xfclump.path = xfclump.path.replace(pathob, newpathob)
+            for material in legacy_materials or ():
+                for texture_group in material.texture_groups:
+                    for texture in texture_group.textures:
+                        if texture.texture_name != 'celshade':
+                            texture.texture_name = rename_code(texture.texture_name)
+                            texture.path = chunk_path(texture.path, texture.texture_name + texture.path[-4:])
+                material.material_name = rename_code(material.material_name)
 
-        #Swap codes in clump materials
-        if colprop.TexMat == True:
-            for mat in xfclump.materials:
-                for texg in mat.texture_groups:
-                    for t in texg.textures:
-                        if t.texture_name != 'celshade':
-                            if t.texture_name[:nc2] == armature.bones[1].name[:-2]:
-                                t.texture_name = colprop['CharacterCode'] + t.texture_name[nc2:]
-                            elif t.texture_name[:nc] == armature.bones[1].name[:-4]:
-                                t.texture_name = colprop['CharacterCode'] + t.texture_name[nc:]
-                            else:
-                                print(f"{t.texture_name} doesn't start with {armature.bones[1].name[:-4]}")
-                            
-                            #Determine Code and object locations in texture path
-                            code = t.path.split('/')[-3]
-                            pathob = t.path.split('/')[-1]
+            material_names = {}
+            for mesh in obj.children_recursive:
+                if mesh.type != 'MESH':
+                    continue
+                mesh_data = mesh.xfbin_mesh_data
+                old_name = mesh_data.xfbin_material
+                if old_name not in material_names:
+                    new_name = rename_code(old_name)
+                    material = bpy.data.materials.get(old_name) if legacy_materials is None else None
+                    if material is not None and new_name != old_name:
+                        material.name = new_name
+                        new_name = material.name
+                    metadata = getattr(material, 'xfbin_material_data', None)
+                    if metadata is not None:
+                        for slot in metadata.NUTextures:
+                            texture = slot.texture
+                            if texture is None:
+                                continue
+                            old_texture_name = texture.texture_name
+                            new_texture_name = rename_code(old_texture_name)
+                            if new_texture_name != old_texture_name:
+                                texture.texture_name = new_texture_name
+                                texture.path = chunk_path(texture.path, new_texture_name + texture.path[-4:])
+                            if slot.texture_name != texture.texture_name:
+                                slot.texture_name = texture.texture_name
+                    material_names[old_name] = new_name
+                if material_names[old_name] != old_name:
+                    mesh_data.xfbin_material = material_names[old_name]
 
-                            #Change clump path code
-                            xfclump = armature_obj.xfbin_clump_data
-                            code = t.path.split('/')[-3]
-                            newcode = colprop['PathCode']
-                            t.path = t.path.replace(code, newcode)
-
-                            #Change clump path object
-                            pathob = t.path.split('/')[-1]
-                            newpathob = t.texture_name + pathob[-4:]
-                            t.path = t.path.replace(pathob, newpathob)
-
-                if mat.material_name[:nc2] == armature.bones[1].name[:-2]:
-                    mat.material_name = colprop['CharacterCode'] + mat.material_name[nc2:]
-                elif mat.material_name[:nc] == armature.bones[1].name[:-4]:
-                    mat.material_name = colprop['CharacterCode'] + mat.material_name[nc:]
-
-            #Reapply materials in meshes after changing the names
-
-            for o in armature_obj.children:
-                for c in o.children:
-                    if c.xfbin_mesh_data.xfbin_material[:nc2] == armature.bones[1].name[:-2]:
-                        c.xfbin_mesh_data.xfbin_material = colprop['CharacterCode'] + c.xfbin_mesh_data.xfbin_material[nc2:]
-                    elif c.xfbin_mesh_data.xfbin_material[:nc] == armature.bones[1].name[:-4]:
-                        c.xfbin_mesh_data.xfbin_material = colprop['CharacterCode'] + c.xfbin_mesh_data.xfbin_material[nc:]
-
-        #change collection name and XFBIN Textures
-        colname = armature.name[:-4]
-        armname = armature.name
-        collection.name = colname
-
-        #make sure that the correct armature is selected
-        colprop.collections = colname
-        colprop.armatures = armname
-
-        #correct XFBIN Textures name
-        for o in collection.objects:
-            if o.name.startswith('#XFBIN Textures') :
-                o.name = o.name[0:16] + '[' + collection.name + ']'
-
-        #change bone names
+        collection.name = obj.name[:-4] if obj.name.endswith(' [C]') else obj.name
+        settings.collections = collection.name
+        settings.armatures = obj.name
+        if texture_object:
+            texture_object.name = f'#XFBIN Textures [{collection.name}]'
         bpy.ops.object.remove_char_code()
-        armature.bones[1].name = colprop['CharacterCode'] + colprop['ModelID']
+        bones[1].name = new_id
         bpy.ops.object.add_char_code()
-
         return {'FINISHED'}
 
 
@@ -1094,44 +1066,38 @@ class Replace_Mats(Operator):
     
     @classmethod
     def poll(cls, context):
-        if bpy.context.mode == 'OBJECT':
-            return True
-        else:
-            return False
-    
+        return context.mode == 'OBJECT' and hasattr(bpy.types.Object, 'xfbin_mesh_data')
+
     def execute(self, context):
-
-        colprop = bpy.context.scene.col_prop
-
-        collection_objects = [o for o in bpy.data.collections[colprop.collections].objects if o.type == 'MESH']
-
-        if colprop.AutoMatID == True:
-            Oldmat = context.object.xfbin_mesh_data['materials'][0]['material_id']
+        settings = context.scene.col_prop
+        active = context.active_object
+        if settings.AutoMatID:
+            materials = getattr(getattr(active, 'xfbin_mesh_data', None), 'materials', ())
+            if not materials:
+                self.report({'WARNING'}, "Select a mesh with an XFBIN material ID")
+                return {'CANCELLED'}
+            old_id = materials[0].material_id
         else:
-            Oldmat = str(colprop.Old_Material_ID.upper())
+            old_id = settings.Old_Material_ID.upper()
 
-        
-        if bpy.context.active_object.type == 'EMPTY':
-            for m in [o for o in bpy.context.active_object.children]:
-                if Oldmat in m.xfbin_mesh_data.materials:
-                    m.xfbin_mesh_data.materials[Oldmat].material_id = colprop.New_Material_ID      
-
-        elif len(bpy.context.selected_objects) > 0:
-            for m in [o for o in bpy.context.selected_objects]:
-                if Oldmat in m.xfbin_mesh_data.materials:
-                    m.xfbin_mesh_data.materials[Oldmat].material_id = colprop.New_Material_ID
-                else:
-                    self.report({"WARNING"}, f"The material you're attempting to replace does not exist in {m.name}")
-
+        if active and active.type == 'EMPTY':
+            objects = active.children
+        elif context.selected_objects:
+            objects = context.selected_objects
+        elif (collection := selected_collection(context)) is not None:
+            objects = collection.objects
         else:
-            self.report({"INFO"}, f"No meshes were selected, Attempting to replace materials for meshes in the whole collecton")
-            for m in [o for o in collection_objects]:
-                if Oldmat in m.xfbin_mesh_data.materials:
-                    m.xfbin_mesh_data.materials[Oldmat].material_id = colprop.New_Material_ID
-                else:
-                    self.report({"WARNING"}, f"The material you're attempting to replace does not exist in {m.name}")
-        
+            self.report({'WARNING'}, "Select meshes or an XFBIN collection")
+            return {'CANCELLED'}
+
+        for obj in objects:
+            if obj.type != 'MESH':
+                continue
+            for material in obj.xfbin_mesh_data.materials:
+                if material.material_id == old_id:
+                    material.material_id = settings.New_Material_ID
         return {'FINISHED'}
+
 
 class Duplicate_XFBIN_Mat(Operator):
     bl_idname = "object.duplicate_mats"
@@ -1140,22 +1106,35 @@ class Duplicate_XFBIN_Mat(Operator):
     
     @classmethod
     def poll(cls, context):
-        if bpy.context.mode == 'OBJECT':
-            return True
-        else:
-            return False
-    
+        obj = context.active_object
+        return context.mode == 'OBJECT' and obj is not None and obj.type == 'MESH' and hasattr(obj, 'xfbin_mesh_data')
+
     def execute(self, context):
+        colprop = context.scene.col_prop
+        active = context.active_object
+        mesh_data = active.xfbin_mesh_data
+        mat = mesh_data.xfbin_material
+        clump = getattr(getattr(active.parent, 'parent', None), 'xfbin_clump_data', None)
+        legacy_materials = getattr(clump, 'materials', None)
+        if legacy_materials is None:
+            original = bpy.data.materials.get(mat)
+            if original is None:
+                self.report({'WARNING'}, "The mesh has no XFBIN material to duplicate")
+                return {'CANCELLED'}
+            duplicate = original.copy()
+            duplicate.name = colprop.XFBIN_Mat or f'{original.name}NEW'
+            mesh_data.xfbin_material = duplicate.name
+            if active.material_slots:
+                active.material_slots[0].material = duplicate
+            else:
+                active.data.materials.append(duplicate)
+            return {'FINISHED'}
 
-        colprop = bpy.context.scene.col_prop
-
-        active = bpy.context.active_object
-
-        mat = active.xfbin_mesh_data.xfbin_material
-
-        matc = active.parent.parent.xfbin_clump_data.materials[mat]
-
-        new = active.parent.parent.xfbin_clump_data.materials.add()
+        matc = legacy_materials.get(mat)
+        if matc is None:
+            self.report({'WARNING'}, "The mesh has no XFBIN material to duplicate")
+            return {'CANCELLED'}
+        new = legacy_materials.add()
         if colprop.XFBIN_Mat != '':
             new.material_name = colprop.XFBIN_Mat
         else:
@@ -1199,89 +1178,34 @@ class Copy_Bone_Pos(Operator):
     
     @classmethod
     def poll(cls, context):
-        if bpy.context.mode == 'OBJECT':
-            return True
-        else:
-            return False
-    
+        return (context.mode == 'OBJECT' and selected_armature(context) is not None
+                and context.scene.armaturelist is not None)
+
     def execute(self, context):
-        colprop = bpy.context.scene.col_prop
-        armaturename = bpy.context.scene.armaturelist.name
-        armature_obj = bpy.data.objects[colprop.armatures]
-        target_obj = bpy.data.objects[armaturename]
-
-        # A dictionary with the bones I want to edit
-        target_bones = ['r clavicle', 'r upperarm', 'r forearm', 'r hand', 'r finger0', 'r finger1',
-                'r finger2','r finger3', 'r finger4','r finger01', 'r finger02', 'r finger11',
-                'r finger12', 'r finger21', 'r finger22', 'r finger31', 'r finger32', 'r finger41',
-                'r finger42', 'l clavicle', 'l upperarm', 'l forearm', 'l hand', 'l finger0','l finger1',
-                'l finger2','l finger3','l finger4', 'l finger01', 'l finger02', 'l finger11', 'l finger12',
-                'l finger21', 'l finger22', 'l finger31', 'l finger32', 'l finger41', 'l finger42',
-                'spine1', 'spine', 'pelvis', 'l thigh', 'l calf', 'l foot', 'l toe0', 'r thigh',
-                'r calf', 'r foot', 'r toe0', 'l arm bone01', 'l arm bone02', 'l arm bone03'
-                'l arm bone04', 'l arm bone05', 'l arm bone06', 'r arm bone01', 'r arm bone02',
-                'r arm bone03', 'r arm bone04', 'r arm bone05', 'r arm bone06', 'l foot bone01',
-                'l foot bone02', 'l foot bone03', 'l foot bone04', 'l foot bone05', 'r foot bone01',
-                'r foot bone02', 'r foot bone03', 'r foot bone04', 'r foot bone05', 'left sleeve',
-                'right sleeve']
-
-
-        bpy.ops.object.remove_char_code()
-        # A dictionary with bones from the base armature that matches the ones in target_bones
-        #base_bones = [b.name for b in armature_obj.data.bones if b.name in target_bones]
-        base_bones = [b.name for b in armature_obj.data.bones]
-
-        # A dictionary with bone from the target armature that matches the ones from the base armature
-        btoc = [b.name for b in target_obj.data.bones if b.name in base_bones]
-
-        # Select the target armature and switch to edit mode
-        bpy.context.view_layer.objects.active = target_obj
-        bpy.ops.object.editmode_toggle()
-
-        # Select matching bones
-        for b in target_obj.data.edit_bones:
-            if b.name in btoc:
-                b.select_head = True
-                b.select_tail = True
-                b.select = True
-
-        # Duplicate, separate and switch back to object mode
-        bpy.ops.armature.duplicate()
-        bpy.ops.armature.separate()
-        bpy.ops.object.editmode_toggle()
-
-        # Select both the new armature and the base armature
-        bpy.ops.object.select_all(action='DESELECT')
-        if bpy.data.objects.get(target_obj.name + '.001') is not None:
-            bpy.data.objects[target_obj.name + '.001'].select_set(True)
-            bpy.data.objects[armature_obj.name].select_set(True)
-        else:
-            self.report({'ERROR'}, f"Didn't find the temporary armature '{target_obj.name + '.001'}' make sure you have the correct armature selected"
-            "\n and the bone names are correct")
+        armature = selected_armature(context)
+        source = context.scene.armaturelist
+        if source == armature or source.data == armature.data:
+            self.report({'WARNING'}, "Select a different source armature")
             return {'CANCELLED'}
 
-        # Merge both armatures then switch to edit mode
-        bpy.context.view_layer.objects.active = armature_obj
-        bpy.ops.object.join()
-        bpy.ops.object.editmode_toggle()
+        bpy.ops.object.remove_char_code()
+        transform = armature.matrix_world.inverted_safe() @ source.matrix_world
+        matrices = {
+            bone.name: transform @ bone.matrix_local
+            for bone in source.data.bones if bone.name in armature.data.bones
+        }
+        if not matrices:
+            self.report({'WARNING'}, "The armatures have no matching bone names")
+            return {'CANCELLED'}
 
-        # Move bones from base armature to the positions of bones from target armature
-        for b in armature_obj.data.edit_bones:
-            if b.name in btoc:
-                '''armature_obj.data.edit_bones[b.name].head.xyz = armature_obj.data.edit_bones[b.name + '.001'].head.xyz
-                armature_obj.data.edit_bones[b.name].tail.xz = armature_obj.data.edit_bones[b.name + '.001'].head.xz
-                armature_obj.data.edit_bones[b.name].tail.y = armature_obj.data.edit_bones[b.name + '.001'].head.y + 0.0001'''
-                armature_obj.data.edit_bones[b.name].matrix = armature_obj.data.edit_bones[b.name + '.001'].matrix
-                
-        # Delete duplicate bones
-            if b.name.endswith('.001'):
-                b.select_head = True
-                b.select_tail = True
-                b.select = True
-                bpy.ops.armature.delete()
-
-        bpy.ops.object.editmode_toggle()
-
+        context.view_layer.objects.active = armature
+        bpy.ops.object.mode_set(mode='EDIT')
+        try:
+            for bone in armature.data.edit_bones:
+                if bone.name in matrices:
+                    bone.matrix = matrices[bone.name]
+        finally:
+            bpy.ops.object.mode_set(mode='OBJECT')
         return {'FINISHED'}
 
 
@@ -1292,16 +1216,19 @@ class CreateClone(Operator):
     
     @classmethod
     def poll(cls, context):
-        if bpy.context.mode == 'OBJECT':
-            return True
-        else:
-            return False
+        return context.mode == 'OBJECT' and selected_armature(context) is not None
     
     def execute(self, context):
 
         colprop = bpy.context.scene.col_prop
 
+        armature = selected_armature(context)
+        if not hasattr(armature, 'xfbin_clump_data') or len(armature.data.bones) < 2:
+            self.report({'WARNING'}, "Select an XFBIN armature with a character ID bone")
+            return {'CANCELLED'}
         bpy.ops.object.add_char_code()
+        bpy.ops.object.select_all(action='DESELECT')
+        context.view_layer.objects.active = armature
 
         bpy.data.objects[colprop.armatures].select_set(True)
 
@@ -1313,7 +1240,7 @@ class CreateClone(Operator):
 
         for o in bpy.context.selected_objects:
             o.name = 'xxxx' + o.name[4:]
-            if o.name.startswith('xxxx') and o.name[-8:-4] == ' [C]':
+            if o.type == 'ARMATURE':
                 bpy.data.objects[o.name].data.bones[1].name = bpy.data.objects[o.name].data.bones[1].name[:-4] + colprop.CloneID
                 for b in bpy.data.objects[o.name].data.bones:
                     if b != bpy.data.objects[o.name].data.bones[1]:
@@ -1364,7 +1291,8 @@ class CreateClone(Operator):
         bpy.data.objects[a[0]].xfbin_clump_data.model_groups.clear()
         g = bpy.data.objects[a[0]].xfbin_clump_data.model_groups.add()
         g.name = 'Group'
-        g.unk = '7F 7F FF FF'
+        if isinstance(getattr(g, 'unk', None), str):
+            g.unk = '7F 7F FF FF'
         for child in bpy.data.objects[a[0]].children:
             m = bpy.data.objects[a[0]].xfbin_clump_data.models.add()
             m.empty = child
@@ -1377,6 +1305,41 @@ class CreateClone(Operator):
 
         return {'FINISHED'}
 
+def copy_model_children(source, target, collection, rename, rename_bone):
+    copies = {source: target}
+    meshes = []
+    for obj in source.children_recursive:
+        duplicate = obj.copy()
+        if obj.data is not None:
+            duplicate.data = obj.data.copy()
+        duplicate.name = rename(obj.name)
+        collection.objects.link(duplicate)
+        copies[obj] = duplicate
+        if obj.type == 'MESH':
+            meshes.append(duplicate)
+
+    clump = target.xfbin_clump_data
+    clump.models.clear()
+    groups = clump.model_groups
+    group = groups[0] if groups else groups.add()
+    group.models.clear()
+    for obj, duplicate in copies.items():
+        if obj == source:
+            continue
+        duplicate.parent = copies[obj.parent]
+        if duplicate.parent_type == 'BONE':
+            duplicate.parent_bone = rename_bone(duplicate.parent_bone)
+        for modifier in duplicate.modifiers:
+            if modifier.type == 'ARMATURE' and modifier.object == source:
+                modifier.object = target
+        if obj.parent == source:
+            nud = duplicate.xfbin_nud_data
+            nud.mesh_bone = rename_bone(nud.mesh_bone)
+            clump.models.add().empty = duplicate
+            group.models.add().empty = duplicate
+    return meshes
+
+
 class Create_bod1_f(Operator):
     bl_idname = "object.bod1f"
     bl_label = "Create bod1_f model"
@@ -1384,415 +1347,264 @@ class Create_bod1_f(Operator):
     
     @classmethod
     def poll(cls, context):
-        if context.mode == 'OBJECT':
-            return True
-        else:
-            return False
-    
+        return (context.mode == 'OBJECT' and selected_armature(context) is not None
+                and hasattr(bpy.types.Object, 'xfbin_clump_data'))
+
     def execute(self, context):
+        settings = context.scene.col_prop
+        collection = selected_collection(context)
+        source = selected_armature(context)
+        target_collection = bpy.data.collections.new(f'{collection.name}_f')
+        context.collection.children.link(target_collection)
+        target = source.copy()
+        target.data = source.data.copy()
+        target.name = f'{source.name}_f'
+        target.data.name = target.name
+        target.show_in_front = True
+        target_collection.objects.link(target)
+        target.xfbin_clump_data.path = source.xfbin_clump_data.path.removesuffix('.max') + '_f.max'
 
-        colprop = context.scene.col_prop
+        code = target.data.bones[1].name if len(target.data.bones) > 2 else None
+        bone_names = {bone.name: f'{bone.name}_f' for bone in target.data.bones if bone.name != code}
+        for bone in target.data.bones:
+            bone.name = bone_names.get(bone.name, bone.name)
+        meshes = copy_model_children(
+            source, target, target_collection, lambda name: f'{name}_f',
+            lambda name: bone_names.get(name, name),
+        )
 
-        collection = bpy.data.collections[colprop.collections]
+        if settings.FlipBones:
+            context.view_layer.objects.active = target
+            bpy.ops.object.mode_set(mode='EDIT')
+            try:
+                side_markers = ('l ', 'r ', ' l', ' r', 'l_', 'r_', '_l', '_r')
+                for bone in target.data.edit_bones:
+                    if abs(bone.head.x) > 0.01 and not any(marker in bone.name for marker in side_markers):
+                        bone.head.x *= -1
+                        bone.tail.x *= -1
+            finally:
+                bpy.ops.object.mode_set(mode='OBJECT')
 
-        new_col = bpy.data.collections.new(f'{collection.name}_f')
+        for mesh in meshes:
+            if settings.FlipMeshes:
+                bpy.ops.object.select_all(action='DESELECT')
+                mesh.select_set(True)
+                context.view_layer.objects.active = mesh
+                mesh.scale.x *= -1
+                bpy.ops.object.mode_set(mode='EDIT')
+                bpy.ops.mesh.select_all(action='SELECT')
+                bpy.ops.mesh.flip_normals()
+                bpy.ops.object.mode_set(mode='OBJECT')
+                bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
+            group_names = {}
+            for vertex_group in mesh.vertex_groups:
+                name = vertex_group.name
+                if settings.FlipMeshes:
+                    prefix = f'{code} ' if code and name.startswith(f'{code} ') else ''
+                    local_name = name[len(prefix):]
+                    for left, right in (('l ', 'r '), ('r ', 'l ')):
+                        if local_name.startswith(left):
+                            name = prefix + right + local_name[2:]
+                            break
+                    else:
+                        if local_name.endswith(('_l', '_r')):
+                            name = name[:-1] + ('r' if name.endswith('l') else 'l')
+                group_names[vertex_group] = bone_names.get(name, name)
+            for vertex_group, name in group_names.items():
+                if vertex_group.name != name:
+                    vertex_group.name = f"__hydra_mirror_{vertex_group.index}"
+            for vertex_group, name in group_names.items():
+                if vertex_group.name != name:
+                    vertex_group.name = name
 
-        bpy.context.collection.children.link(new_col)
-
-        for obj in collection.objects:
-            '''#Dynamics object
-            if obj.name.startswith('#XFBIN Dynamics'):
-                #create the object
-                dyn_obj = bpy.data.objects.new(f'#XFBIN Dynamics [{collection.name}_f]', None)
-                dyn_obj.empty_display_type = obj.empty_display_type
-                dyn_obj.empty_display_size = obj.empty_display_size
-                #link the object
-                new_col.objects.link(dyn_obj)
-                
-                #copy props from old object
-                bpy.context.view_layer.objects.active = obj
-                bpy.ops.xfbin_panel.copy_group(prop_path='xfbin_dynamics_data', prop_name='Dynamics Properties')
-                
-                #paste props to the new object
-                bpy.context.view_layer.objects.active = dyn_obj
-                bpy.ops.xfbin_panel.paste_group(prop_path='xfbin_dynamics_data', prop_name='Dynamics Properties')
-                
-                #correct clump name and path
-                clump_name = obj.xfbin_dynamics_data.clump_name
-                path = obj.xfbin_dynamics_data.path
-                dyn_obj.xfbin_dynamics_data.clump_name = obj.xfbin_dynamics_data.clump_name + '_f'
-                dyn_obj.xfbin_dynamics_data.path = f'{obj.xfbin_dynamics_data.path[:-(len(clump_name) + 4)]}{clump_name}_f.max'
-                
-                spg = dyn_obj.xfbin_dynamics_data.spring_groups
-                for i in (range(len(spg))):
-                    print(spg[i].name)
-                    spg[i].bone_spring += '_f'
-                    spg[i].name = f'Spring Group [{spg[i].bone_spring}]'
-                
-                col = dyn_obj.xfbin_dynamics_data.collision_spheres
-                for i in range(len((col))):
-                    col[i].bone_collision += '_f'
-                    col[i].name = f'Collision Sphere {i} [{col[i].bone_collision}]'
-                    if col[i].attach_groups:
-                        for spring in col[i].attached_groups:
-                            spring.value = f'{spring.value[:-1]}_f]'''
-
-            
-            #Armature object
-            if obj.type == 'ARMATURE':
-                #set armature
-                colprop.armatures = obj.name
-                
-                bpy.ops.object.remove_char_code()
-                #create a new object with the armature data
-                data = obj.data.copy()
-                
-                arm_obj = bpy.data.objects.new(f'{obj.name}_f', data)
-                arm_obj.data.name = arm_obj.name
-                arm_obj.show_in_front = True
-                
-                #link the objects
-                new_col.objects.link(arm_obj)
-                
-                #flip bones
-                if colprop.FlipBones:
-                
-                    sfx_pfx = ('l ', 'r ', ' l', ' r', 'l_', 'r_', '_l', '_r')
-                    
-                    bpy.context.view_layer.objects.active = arm_obj
-                    bpy.ops.object.editmode_toggle()
-                    bpy.ops.armature.select_all(action='DESELECT')
-                    for bone in arm_obj.data.edit_bones:
-                        if not any(x in bone.name for x in sfx_pfx) and bone.head.x > 0.01 or not any(x in bone.name for x in sfx_pfx) and bone.head.x < -0.01:
-                            bone.head.x *= -1
-                            bone.tail.x *= -1
-                    bpy.ops.object.editmode_toggle()
-
-                #copy props
-                bpy.context.view_layer.objects.active = obj
-                bpy.ops.xfbin_panel.copy_group(prop_path='xfbin_clump_data', prop_name='Xfbin Clump Data')
-                
-                bpy.context.view_layer.objects.active = arm_obj
-                bpy.ops.xfbin_panel.paste_group(prop_path='xfbin_clump_data', prop_name='Xfbin Clump Data')
-
-                arm_obj.xfbin_clump_data.path = obj.xfbin_clump_data.path[:-4] + '_f.max'
-                
-                #model group
-                model_group = arm_obj.xfbin_clump_data.model_groups[0]
-                
-                #clear stuff
-                arm_obj.xfbin_clump_data.models.clear()
-                model_group.models.clear()
-                
-                
-                for old_obj in obj.children:
-                    new_mesh = old_obj.data.copy()
-                    new_mesh.name = old_obj.data.name + '_f'
-                    
-                    new_obj = bpy.data.objects.new(f'{old_obj.name}_f', new_mesh)
-                    new_obj.empty_display_type = old_obj.empty_display_type
-                    new_obj.empty_display_size = old_obj.empty_display_size
-                    
-                    #link the object
-                    new_col.objects.link(new_obj)
-                    
-                    #copy props
-                    bpy.context.view_layer.objects.active = old_obj
-                    bpy.ops.xfbin_panel.copy_group(prop_path='xfbin_nud_data', prop_name='Xfbin Nud Data')
-                    
-                    #paste props
-                    bpy.context.view_layer.objects.active = new_obj
-                    bpy.ops.xfbin_panel.paste_group(prop_path='xfbin_nud_data', prop_name='Xfbin Nud Data')
-                    
-                    #set the parent
-                    new_obj.parent = arm_obj
-                    new_obj.parent_type = old_obj.parent_type
-                    if new_obj.parent_type == 'BONE':
-                        new_obj.parent_bone = old_obj.parent_bone
-                    
-                    #set mesh bone
-                    new_obj.xfbin_nud_data.mesh_bone = f'{old_obj.xfbin_nud_data.mesh_bone}_f'
-                    
-                    #add empties to models list
-                    model = arm_obj.xfbin_clump_data.models.add()
-                    model.old_obj = new_obj
-                    
-                    model2 = model_group.models.add()
-                    model2.old_obj = new_obj
-
-                    
-                    #add armature modifier
-                    mod = new_obj.modifiers.new(arm_obj.name, 'ARMATURE')
-                    mod.object = arm_obj
-                    
-                    #copy props
-                    bpy.context.view_layer.objects.active = old_obj
-                    bpy.ops.xfbin_panel.copy_group(prop_path='xfbin_mesh_data', prop_name='Xfbin Mesh Data')
-                    
-                    #paste props
-                    bpy.context.view_layer.objects.active = new_obj
-                    bpy.ops.xfbin_panel.paste_group(prop_path='xfbin_mesh_data', prop_name='Xfbin Mesh Data')
-                    
-                    if colprop.FlipMeshes == True:
-                        #mirror active object
-                        bpy.ops.object.select_all(action='DESELECT')
-                        new_obj.select_set(True)
-                        new_obj.scale[0] = new_obj.scale[0] * -1
-                        bpy.ops.object.editmode_toggle()
-                        bpy.ops.mesh.select_all(action='SELECT')
-                        bpy.ops.mesh.flip_normals()
-                        bpy.ops.object.editmode_toggle()
-                        bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
-
-                        #mirror vertex groups
-                        
-                        sfx_pfx_dict = {
-                                        'l ':'Left ',
-                                        'r ':'Right ',
-                                        '_l':'_Left',
-                                        '_r':'_Right',
-                                        }
-
-                        
-                        for v in new_obj.vertex_groups:
-                            if v.name[:2] in sfx_pfx_dict:
-                                v.name = sfx_pfx_dict[v.name[:2]] + v.name[2:]
-                            elif v.name[-2:] in sfx_pfx_dict:
-                                v.name = v.name[:-2] + sfx_pfx_dict[v.name[-2:]]
-                            
-                        for v in new_obj.vertex_groups:
-                            if v.name.startswith('Left '):
-                                v.name = f'r {v.name[5:]}'
-                            elif v.name.startswith('Right '):
-                                v.name = f'l {v.name[6:]}'
-                            elif v.name.endswith('_Left'):
-                                v.name = f'{v.name[:-5]}_r'
-                            elif v.name.endswith('_Right'):
-                                v.name = f'{v.name[:-6]}_l'
-                if len(arm_obj.data.bones) > 2:
-                    for b in arm_obj.data.bones:
-                        if b.name != obj.data.bones[1].name:
-                            b.name = f'{b.name}_f'
-                else:
-                    for b in arm_obj.data.bones:
-                        b.name = f'{b.name}_f'
-                
-                
-        bpy.ops.object.add_char_code()
-
-        colprop.collections = collection.name + '_f'
-
-
+        settings.collections = target_collection.name
+        settings.armatures = target.name
         return {'FINISHED'}
+
+
+def convert_body(operator, context, *, to_damage):
+    source = selected_armature(context)
+    if len(source.data.bones) < 2:
+        operator.report({'WARNING'}, "The armature has no character ID bone")
+        return {'CANCELLED'}
+
+    old_id = source.data.bones[1].name
+    character = old_id[:4]
+    damage_prefix = f'{character}dmg01_'
+    old_clump = source.xfbin_clump_data
+    old_name = old_clump.name or source.name.removesuffix(' [C]')
+    if not old_name.startswith(character) or to_damage == old_id.startswith(damage_prefix):
+        operator.report({'WARNING'}, "Select a regular body" if to_damage else "Select a damage body")
+        return {'CANCELLED'}
+
+    old_prefix, new_prefix = (character, damage_prefix) if to_damage else (damage_prefix, character)
+    if not old_name.startswith(old_prefix):
+        operator.report({'WARNING'}, "The clump name does not match the character ID")
+        return {'CANCELLED'}
+    new_id = new_prefix + old_id[len(old_prefix):]
+    new_name = new_prefix + old_name[len(old_prefix):]
+    armature_name = f'{new_name} [C]'
+    collection_name = f'{old_name}_dmg01' if to_damage else new_name
+    if armature_name in bpy.data.objects or armature_name in bpy.data.armatures:
+        operator.report({'WARNING'}, f'{armature_name} already exists')
+        return {'CANCELLED'}
+
+    def rename(name):
+        if name == old_id or name.startswith(old_id + ' ') or name.startswith(old_id + '_'):
+            return new_id + name[len(old_id):]
+        return name
+
+    def rename_path(path):
+        filename = path.replace(chr(92), '/').rsplit('/', 1)[-1]
+        directory = path[:-len(filename)] if filename else path
+        return f'{directory}{new_name}.max'
+
+    def model_name(name):
+        return re.sub(r'\.[0-9]{3,}$', '', name)
+
+    def damage_variant(name):
+        return (not to_damage and name.startswith(old_id + ' ')
+                and name.endswith(('_dmg', '_mud')))
+
+    collection = bpy.data.collections.new(collection_name)
+    context.collection.children.link(collection)
+    target = source.copy()
+    target.data = source.data.copy()
+    target.name = armature_name
+    target.data.name = armature_name
+    collection.objects.link(target)
+
+    for bone in target.data.bones:
+        bone.name = rename(bone.name)
+
+    clump = target.xfbin_clump_data
+    clump.name = new_name
+    clump.path = rename_path(old_clump.path)
+
+    descendants = source.children_recursive
+    omitted = set()
+    for obj in source.children:
+        if damage_variant(model_name(obj.name)):
+            omitted.add(obj)
+            omitted.update(obj.children_recursive)
+
+    copies = {source: target}
+    by_name = {}
+    for obj in descendants:
+        if obj in omitted:
+            continue
+        duplicate = obj.copy()
+        if obj.data is not None:
+            duplicate.data = obj.data.copy()
+            duplicate.data.name = rename(model_name(obj.data.name))
+        duplicate.name = rename(model_name(obj.name))
+        collection.objects.link(duplicate)
+        copies[obj] = duplicate
+        by_name[obj.name] = duplicate
+        by_name.setdefault(model_name(obj.name), duplicate)
+
+    for obj in descendants:
+        if obj in omitted:
+            continue
+        duplicate = copies[obj]
+        duplicate.parent = copies[obj.parent]
+        if duplicate.parent_type == 'BONE':
+            duplicate.parent_bone = rename(duplicate.parent_bone)
+        if hasattr(duplicate, 'xfbin_nud_data'):
+            nud = duplicate.xfbin_nud_data
+            nud.mesh_bone = rename(nud.mesh_bone)
+            if hasattr(nud, 'hit_chunk_name'):
+                nud.hit_chunk_name = rename(nud.hit_chunk_name)
+        for modifier in duplicate.modifiers:
+            if modifier.type == 'ARMATURE' and modifier.object == source:
+                modifier.object = target
+        for group in duplicate.vertex_groups:
+            group.name = rename(group.name)
+
+    extra_groups = getattr(clump, 'extra_groups', ())
+    for models in [clump.models, *(group.models for group in clump.model_groups),
+                   *(group.models for group in extra_groups)]:
+        for i in reversed(range(len(models))):
+            entry = models[i]
+            pointer = 'object' if hasattr(entry, 'object') else 'empty'
+            original = getattr(entry, pointer)
+            name = model_name(original.name if original else entry.value)
+            if original in omitted or damage_variant(name):
+                models.remove(i)
+                continue
+            duplicate = copies.get(original) if original else by_name.get(entry.value)
+            setattr(entry, pointer, duplicate)
+            # Export groups use chunk names without Blender's uniqueness suffix.
+            entry.value = rename(name)
+
+    dynamics = getattr(target, 'xfbin_dynamics_data', None)
+    if dynamics is not None:
+        if dynamics.path:
+            dynamics.path = rename_path(dynamics.path)
+        if dynamics.clump_name == old_name:
+            dynamics.clump_name = new_name
+        if dynamics.name == old_name:
+            dynamics.name = new_name
+        for spring in dynamics.spring_groups:
+            old_bone = spring.bone_spring
+            new_bone = rename(old_bone)
+            if old_bone != new_bone:
+                initialized = spring.init_done
+                spring.init_done = False
+                spring.bone_spring = new_bone
+                spring.name = spring.name.replace(old_bone, new_bone)
+                spring.init_done = initialized
+        for sphere in dynamics.collision_spheres:
+            old_bone = sphere.bone_collision
+            new_bone = rename(old_bone)
+            if old_bone != new_bone:
+                initialized = sphere.init_done
+                sphere.init_done = False
+                sphere.bone_collision = new_bone
+                sphere.name = sphere.name.replace(old_bone, new_bone)
+                sphere.init_done = initialized
+            for attachment in sphere.attached_groups:
+                old_bone = attachment.bone_spring
+                new_bone = rename(old_bone)
+                if old_bone != new_bone:
+                    initialized = attachment.init_done
+                    attachment.init_done = False
+                    attachment.bone_spring = new_bone
+                    attachment.name = attachment.name.replace(old_bone, new_bone)
+                    attachment.init_done = initialized
+
+    settings = context.scene.col_prop
+    settings.collections = collection.name
+    settings.armatures = target.name
+    context.view_layer.objects.active = target
+    return {'FINISHED'}
+
 
 class ToDmgBody(Operator):
     bl_idname = "object.reg_bod"
-    bl_label = "Regular to DMG" 
-    bl_description = ('Creates a damage body from the selected model.')
-    
+    bl_label = "Regular to DMG"
+    bl_description = "Copy the model with armor-break names and XFBIN paths"
+
     @classmethod
     def poll(cls, context):
-        if bpy.context.mode == 'OBJECT' and bpy.context.scene.col_prop.collections != "":
-            return True
-        else:
-            return False
-        
+        return (context.mode == 'OBJECT' and selected_armature(context) is not None
+                and hasattr(bpy.types.Object, 'xfbin_clump_data'))
+
     def execute(self, context):
-        
-        colprop = bpy.context.scene.col_prop
-
-        armature = bpy.data.objects[colprop.armatures]
-
-        old_col = bpy.data.collections[colprop.collections]
-
-        new_col = bpy.data.collections.new(f'{armature.name[:-4]}_dmg01')
-
-        bpy.context.collection.children.link(new_col)
-
-        bpy.ops.object.remove_char_code()
-
-        armobj = armature.copy()
-        armobj.data = armature.data.copy()
-        armobj.name = f"{armature.name[:-4]}dmg01_{armature.name[-4:]}"
-
-        armobj.show_in_front = True
-        armobj.data.name = armobj.name
-        new_col.objects.link(armobj)
-        armobj.data.bones[1].name = f"{armature.data.bones[1].name[:4]}dmg01_{armature.data.bones[1].name[4:]}"
-        armobj['xfbin_clump'] = 1
-
-        colprop.collections = new_col.name
-        colprop.armatures = armobj.name
-
-        bpy.ops.object.add_char_code()
-
-        armobj.xfbin_clump_data.path = f"{armature.xfbin_clump_data.path[:-12]}{armobj.name}.max"
-
-
-        #Dynamics
-        dyn_Data = armobj.xfbin_dynamics_data
-        
-        spg = dyn_Data.spring_groups
-        for i in (range(len(spg))):
-            spg[i].init_done = False
-            spg[i].bone_spring = f'{armobj.data.bones[1].name}{spg[i].bone_spring[8:]}'
-            spg[i].name = spg[i].bone_spring
-            spg[i].init_done = True
-            #spg[i].name = f'Spring Group [{spg[i].bone_spring}]'
-        
-        col = dyn_Data.collision_spheres
-        for i in range(len((col))):
-            col[i].bone_collision = f'{armobj.data.bones[1].name}{col[i].bone_collision[8:]}'
-            col[i].name = f'Collision Sphere {i} [{col[i].bone_collision}]'
-            if col[i].attach_groups:
-                for spring in col[i].attached_groups:
-                    bone = spring.bone_spring
-                    new_bone = f"{armobj.data.bones[1].name}{bone[8:]}"
-                    spring.bone_spring = f'{new_bone}'
-            
-        #model group
-        model_group = armobj.xfbin_clump_data.model_groups[0]
-        
-        #clear stuff
-        armobj.xfbin_clump_data.models.clear()
-        model_group.models.clear()
-        exclude = [o for o in armature.children if not o.name.startswith(f"{armature.data.bones[1].name}{o.name[8:]}")]
-        #exclude = ["asianimel", "asianimer", "udeanml", "udeanmr"]
-        for obj in armature.children:
-           
-            if any(x.name == obj.name for x in exclude):
-                object_name = obj.name
-            else:
-                object_name = f"{armobj.data.bones[1].name}{obj.name[8:]}"
-            
-
-            #duplicate the object
-            new_object = obj.copy()
-            new_object.data = obj.data.copy()
-            new_object.name = object_name
-            
-            #link the object
-            new_col.objects.link(new_object)
-            
-            #set the parent
-            new_object.parent = armobj
-            
-            #set mesh bone
-            new_object.xfbin_nud_data.mesh_bone = f'{armobj.data.bones[1].name}{obj.xfbin_nud_data.mesh_bone[8:]}'
-            
-            model2 = model_group.models.add()
-            model2.object = new_object
-            
-            bpy.ops.object.remove_char_code()
-            bpy.ops.object.add_char_code()
-
-        return {'FINISHED'}
+        return convert_body(self, context, to_damage=True)
 
 
 class ToRegularBody(Operator):
     bl_idname = "object.dmg_bod"
-    bl_label = "DMG to Regular" 
-    bl_description = ('Converts models that end with _dmg01 to a regular one.')
-    
+    bl_label = "DMG to Regular"
+    bl_description = "Copy the model with regular names and XFBIN paths"
+
     @classmethod
     def poll(cls, context):
-        if bpy.context.mode == 'OBJECT' and bpy.context.scene.col_prop.collections != "":
-            return True
-        else:
-            return False
-        
+        return ToDmgBody.poll(context)
+
     def execute(self, context):
-        
-        colprop = bpy.context.scene.col_prop
-
-        armature = bpy.data.objects[colprop.armatures]
-
-        old_col = bpy.data.collections[colprop.collections]
-
-        new_col = bpy.data.collections.new(f'{armature.name[:-4]}_dmg01')
-        new_col = bpy.data.collections.new(f'{armature.name[:4]}{armature.name[10:]}')
-
-        bpy.context.collection.children.link(new_col)
-
-        bpy.ops.object.remove_char_code()
-
-        armobj = armature.copy()
-        armobj.data = armature.data.copy()
-        armobj.name = f"{armature.name[:-4]}dmg01_{armature.name[-4:]}"
-        armobj.name = f"{armature.name[:4]}{armature.name[10:]}"
-
-        armobj.show_in_front = True
-        armobj.data.name = armobj.name
-        new_col.objects.link(armobj)
-        armobj.data.bones[1].name = f"{armature.data.bones[1].name[:4]}{armature.data.bones[1].name[10:]}"
-        armobj['xfbin_clump'] = 1
-
-        colprop.collections = new_col.name
-        colprop.armatures = armobj.name
-
-        bpy.ops.object.add_char_code()
-
-        armobj.xfbin_clump_data.path = armobj.xfbin_clump_data.path.replace(armature.xfbin_clump_data.path.split("\\")[-1], "") + f"{armobj.name}.max"
-
-
-        #Dynamics
-        dyn_Data = armobj.xfbin_dynamics_data
-        
-        spg = dyn_Data.spring_groups
-        for i in (range(len(spg))):
-            spg[i].init_done = False
-            spg[i].bone_spring = f'{armobj.data.bones[1].name}{spg[i].bone_spring[14:]}'
-            spg[i].name = spg[i].bone_spring
-            spg[i].init_done = True
-            #spg[i].name = f'Spring Group [{spg[i].bone_spring}]'
-        
-        col = dyn_Data.collision_spheres
-        for i in range(len((col))):
-            col[i].bone_collision = f'{armobj.data.bones[1].name}{col[i].bone_collision[14:]}'
-            col[i].name = f'Collision Sphere {i} [{col[i].bone_collision}]'
-            if col[i].attach_groups:
-                for spring in col[i].attached_groups:
-                    bone = spring.bone_spring
-                    new_bone = f"{armobj.data.bones[1].name}{bone[14:]}"
-                    spring.bone_spring = f'{new_bone}'
-            
-        #model group
-        model_group = armobj.xfbin_clump_data.model_groups[0]
-        
-        #clear stuff
-        armobj.xfbin_clump_data.models.clear()
-        model_group.models.clear()
-        exclude = [o for o in armature.children if not o.name.startswith(f"{armature.data.bones[1].name}{o.name[14:]}")]
-        for obj in armature.children:
-           
-            if any(x.name == obj.name for x in exclude):
-                object_name = obj.name
-            else:
-                object_name = f"{armobj.data.bones[1].name}{obj.name[14:]}"
-            
-
-            #duplicate the object
-            new_object = obj.copy()
-            new_object.data = obj.data.copy()
-            new_object.name = object_name
-            
-            #link the object
-            new_col.objects.link(new_object)
-            
-            #set the parent
-            new_object.parent = armobj
-            
-            #set mesh bone
-            new_object.xfbin_nud_data.mesh_bone = f'{armobj.data.bones[1].name}{obj.xfbin_nud_data.mesh_bone[14:]}'
-            
-            model2 = model_group.models.add()
-            model2.object = new_object
-            
-            bpy.ops.object.remove_char_code()
-            bpy.ops.object.add_char_code()
-
-        return {'FINISHED'}
-
+        return convert_body(self, context, to_damage=False)
 
 
 class CreateBoneList(bpy.types.Operator):
@@ -1822,47 +1634,68 @@ class CreateBoneList(bpy.types.Operator):
         return {'FINISHED'}
 
 
+def copy_retargeted_action(source_action, source, target, *, prune=False):
+    action = source_action.copy()
+    source_code, target_code = source.name[:4], target.name[:4]
+    action.name = source_action.name.replace(source_code, target_code)
+    animation = source.animation_data
+    source_slot = getattr(animation, "action_slot", None) if animation and animation.action == source_action else None
+    slot = None
+    if source_slot:
+        slot = next((item for item in action.slots if item.handle == source_slot.handle), None)
+    if slot is None:
+        object_slots = [item for item in getattr(action, "slots", ()) if item.target_id_type == 'OBJECT']
+        slot = next((item for item in object_slots if item.identifier[2:] == source.name), None)
+        if slot is None and object_slots:
+            slot = object_slots[0]
+
+    if slot is None:
+        # Blender 4.2 actions store curves and groups directly on the action.
+        channels = [action] if hasattr(action, 'fcurves') else []
+    else:
+        channels = [
+            bag for layer in action.layers for strip in layer.strips
+            if strip.type == 'KEYFRAME'
+            if (bag := strip.channelbag(slot)) is not None
+        ]
+
+    for channel in channels:
+        for curve in list(channel.fcurves):
+            curve.data_path = curve.data_path.replace(source_code, target_code)
+            if prune and curve.data_path.startswith('pose.bones['):
+                try:
+                    target.path_resolve(curve.data_path)
+                except ValueError:
+                    channel.fcurves.remove(curve)
+        for group in list(channel.groups):
+            group.name = group.name.replace(source_code, target_code)
+            if prune and not group.channels:
+                channel.groups.remove(group)
+
+    target_animation = target.animation_data_create()
+    target_animation.action = action
+    if slot is not None:
+        target_animation.action_slot = slot
+    return action
+
+
 class RetargetStormAnim(bpy.types.Operator):
     bl_idname = "object.retarget_storm_anim"
     bl_label = "Retarget Storm Anim"
     bl_description = "Retargets the animation from the source armature to the target armature"
 
     def execute(self, context):
-        colprop = bpy.context.scene.col_prop
-        reprop = bpy.context.scene.retarget_prop
-
-        anims_object = bpy.data.objects[reprop.anims_object]
-        
         source = context.scene.main_armature
         target = context.scene.target_armature
         if source is None or target is None:
             self.report({'ERROR'}, "Please select both armatures")
             return {'CANCELLED'}
 
-        #get the source animation
-        source_action = source.animation_data.action
+        source_action = source.animation_data.action if source.animation_data else None
         if source_action is None:
-            self.report({'ERROR'}, "source armature has no animation")
+            self.report({'ERROR'}, "Source armature has no animation")
             return {'CANCELLED'}
-        
-        #create a new action for the target armature
-        target_action = source_action.copy()
-
-        #rename the action
-        target_action.name = source_action.name.replace(source.name[:4], target.name[:4])
-
-        #rename groups
-        for group in target_action.groups:
-            group.name = group.name.replace(source.name[:4], target.name[:4])
-        
-        #rename fcurves
-        for fcurve in target_action.fcurves:
-            fcurve.data_path = fcurve.data_path.replace(source.name[:4], target.name[:4])
-        
-        #set the action to the target armature
-        target.animation_data_create()
-        target.animation_data.action = target_action
-
+        copy_retargeted_action(source_action, source, target)
         return {'FINISHED'}
 
 
@@ -1878,12 +1711,16 @@ class RetargetAllStormAnims(bpy.types.Operator):
         source = context.scene.main_armature
         target = context.scene.target_armature
 
-        anims_object = bpy.data.objects[reprop.anims_object]
+        anims_object = bpy.data.objects.get(reprop.anims_object)
 
         if source is None or target is None:
             self.report({'ERROR'}, "Please select both armatures")
             return {'CANCELLED'}
         
+        if not getattr(anims_object, 'xfbin_anm_chunks_data', None):
+            self.report({'ERROR'}, "Select an XFBIN animation object")
+            return {'CANCELLED'}
+
         for chunk in anims_object.xfbin_anm_chunks_data.anm_chunks:
             
             #action = bpy.data.actions.get(f'{chunk.name} ({clump.name[:-4]})')
@@ -1892,26 +1729,9 @@ class RetargetAllStormAnims(bpy.types.Operator):
             source_action =  bpy.data.actions.get(name)
 
             if source_action:
-                #make a copy of the source action
-                target_action = source_action.copy()
-
-                #rename the action
-                target_action.name = source_action.name.replace(source.name[:4], target.name[:4])
-
-                #rename groups
-                for group in target_action.groups:
-                    group.name = group.name.replace(source.name[:4], target.name[:4])
-                
-                #rename fcurves
-                for fcurve in target_action.fcurves:
-                    fcurve.data_path = fcurve.data_path.replace(source.name[:4], target.name[:4])
-                
-                #set the action to the target armature
-                target.animation_data_create()
-                target.animation_data.action = target_action
+                copy_retargeted_action(source_action, source, target).use_fake_user = True
             else:
                 self.report({'WARNING'}, f"Action {chunk.name} not found, skipping...")
-                continue
 
         return {'FINISHED'}
 
@@ -1928,8 +1748,11 @@ class CloneAnmObject(bpy.types.Operator):
         source = context.scene.main_armature
         target = context.scene.target_armature
 
-        source_anims_object = bpy.data.objects[reprop.anims_object]
+        source_anims_object = bpy.data.objects.get(reprop.anims_object)
 
+        if source is None or target is None or not getattr(source_anims_object, 'xfbin_anm_chunks_data', None):
+            self.report({'ERROR'}, "Select both armatures and an XFBIN animation object")
+            return {'CANCELLED'}
         target_anims_object = source_anims_object.copy()
         target_anims_object.name = source_anims_object.name.replace(source.name[:4], target.name[:4])
 
@@ -1950,10 +1773,8 @@ class CloneAnmObject(bpy.types.Operator):
             source_action =  bpy.data.actions.get(f'{chunk.name}')
 
             if source_action:
-                #make a copy of the source action
-                target_action = source_action.copy()
-
-                #rename the anm chunk and action
+                target_action = copy_retargeted_action(source_action, source, target, prune=True)
+                target_action.use_fake_user = True
                 target_action.name = chunk.name = chunk.name.replace(source.name[:4], target.name[:4])
 
                 #rename clumps
@@ -1974,32 +1795,6 @@ class CloneAnmObject(bpy.types.Operator):
                         clump.name = clump.name.replace(source.name[:4], target.name[:4])
                         
 
-                #rename groups
-                for group in target_action.groups:
-                    group.name = group.name.replace(source.name[:4], target.name[:4])
-                
-                #rename fcurves
-                for fcurve in target_action.fcurves:
-                    fcurve.data_path = fcurve.data_path.replace(source.name[:4], target.name[:4])
-                
-                #rename yo mama
-
-                #remove groups and fcurves that don't exist in the target armature
-                for group in target_action.groups:
-                    if group.name not in target.data.bones:
-                        target_action.groups.remove(group)
-
-                for fcurve in target_action.fcurves:
-                    pose_curve = fcurve.data_path.split('"')[1]
-                    if pose_curve not in target.pose.bones:
-                        target_action.fcurves.remove(fcurve)
-                
-                #set the action to the target armature
-                target.animation_data_create()
-                target.animation_data.action = target_action
-
-            
-
         return {'FINISHED'}
 
 
@@ -2015,13 +1810,19 @@ class CorrectAnmNames(bpy.types.Operator):
         source = context.scene.main_armature
         target = context.scene.target_armature
 
-        anims_object = bpy.data.objects[reprop.anims_object]
+        anims_object = bpy.data.objects.get(reprop.anims_object)
 
         if source is None or target is None:
             self.report({'ERROR'}, "Please select both armatures")
             return {'CANCELLED'}
         
+        if not getattr(anims_object, 'xfbin_anm_chunks_data', None):
+            self.report({'ERROR'}, "Select an XFBIN animation object")
+            return {'CANCELLED'}
+
         for chunk in anims_object.xfbin_anm_chunks_data.anm_chunks:
+            if not chunk.anm_clumps:
+                continue
             clump = chunk.anm_clumps[0]
             action =  bpy.data.actions.get(f'{chunk.name} ({clump.name})')
 
@@ -2055,86 +1856,106 @@ class ExportDict(bpy.types.Operator, ExportHelper):
         self.report({'INFO'}, "Saved bone dictionary to " + self.filepath)
         return {'FINISHED'}
 
-class RemakeShaders(bpy.types.Operator):
+def build_texture_preview(name, textures):
+    material = bpy.data.materials.new(name)
+    rebuild_texture_nodes(material, textures)
+    return material
+
+
+def texture_image(texture):
+    image_ref = texture.texture
+    name = image_ref if isinstance(image_ref, str) else getattr(image_ref, 'name', texture.texture_name)
+    return bpy.data.images.get(name + '_0') or bpy.data.images.get(name)
+
+
+def rebuild_texture_nodes(material, textures):
+    if material.node_tree is None:
+        material.use_nodes = True
+    tree = material.node_tree
+    shader = next((node for node in tree.nodes if node.type == 'BSDF_PRINCIPLED'), None)
+    if shader is None:
+        shader = tree.nodes.new('ShaderNodeBsdfPrincipled')
+        output = next((node for node in tree.nodes if node.type == 'OUTPUT_MATERIAL'), None)
+        if output is None:
+            output = tree.nodes.new('ShaderNodeOutputMaterial')
+        tree.links.new(shader.outputs['BSDF'], output.inputs['Surface'])
+    excluded = {'celshade', 'haching', 'haching1', 'haching2', 'haching_n', '1efc_pro_noise01'}
+    color = None
+    for index, texture in enumerate(textures):
+        if index and texture.texture_name in excluded:
+            continue
+        uv = tree.nodes.new('ShaderNodeUVMap')
+        uv.uv_map = f'UV_{index}'
+        image = tree.nodes.new('ShaderNodeTexImage')
+        image.name = f'Texture_{index}'
+        image.image = texture_image(texture)
+        tree.links.new(uv.outputs['UV'], image.inputs['Vector'])
+        if color is None:
+            clip = tree.nodes.new('ShaderNodeMath')
+            clip.operation = 'GREATER_THAN'
+            clip.inputs[1].default_value = 0.5
+            tree.links.new(image.outputs['Alpha'], clip.inputs[0])
+            tree.links.new(clip.outputs[0], shader.inputs['Alpha'])
+            color = image.outputs['Color']
+        else:
+            mix = tree.nodes.new('ShaderNodeMixRGB')
+            tree.links.new(image.outputs['Alpha'], mix.inputs[0])
+            tree.links.new(color, mix.inputs[1])
+            tree.links.new(image.outputs['Color'], mix.inputs[2])
+            color = mix.outputs[0]
+    if color is not None:
+        tree.links.new(color, shader.inputs['Base Color'])
+
+
+class RemakeShaders(Operator):
     bl_idname = "object.remake_shaders"
     bl_label = "Remake XFBIN Shaders"
-    bl_description = 'Delete the current shaders and remake them, this is useful for when you import a texture file'
+    bl_description = "Rebuild preview materials from the imported XFBIN textures"
+
     @classmethod
     def poll(cls, context):
-        return bpy.context.mode == 'OBJECT'
-    
+        return (context.mode == 'OBJECT' and context.object is not None
+                and bool(context.object.users_collection)
+                and hasattr(bpy.types.Object, 'xfbin_mesh_data'))
+
     def execute(self, context):
-        #Shader functions
-        shaders_dict = {'00 00 F0 0A': F00A, '00 01 F0 0A': F00A, '00 02 F0 0A': _02_F00A, '00 05 F0 0D': _05_F00D,
-        '00 01 F0 0D': _05_F00D, '00 01 F0 03': _01_F003, '00 05 F0 03': _01_F003, '00 05 F0 02': _05_F002, '00 07 F0 02':_07_F002,
-        '00 00 E0 02': E002, '00 07 F0 10':_07_F010, '00 03 F0 10':_07_F010, '00 07 F0 0D':_07_F00D, '00 01 F0 02':_01_F002,
-        '00 01 F0 08':_01_F008, '00 01 F0 0F':_01_F00F, '00 03 F0 0F':_03_F00F}
-        objects = [o for o in context.object.users_collection[0].objects if o.type == 'MESH']
-        for o in objects:
-            parent = o.parent.parent
-            xfbin_mat = parent.xfbin_clump_data.materials[o.xfbin_mesh_data.xfbin_material]
-            if f'[XFBIN] {xfbin_mat.name}' in bpy.data.materials:
-                bpy.data.materials.remove(bpy.data.materials.get(f'[XFBIN] {xfbin_mat.name}'))
-
-
-        for o in objects:
-            parent = o.parent.parent
-            if o.xfbin_mesh_data.materials[0].name in shaders_dict:
-                meshmat = o.xfbin_mesh_data.materials[0]
-                xfbin_mat = parent.xfbin_clump_data.materials[o.xfbin_mesh_data.xfbin_material]
-                if f'[XFBIN] {xfbin_mat.name}' not in bpy.data.materials:
-                    material = shaders_dict.get(o.xfbin_mesh_data.materials[0].name)(self, meshmat, xfbin_mat, f'[XFBIN] {xfbin_mat.name}', xfbin_mat.name)
-                    o.material_slots[0].material = material
-                else:
-                    o.material_slots[0].material = bpy.data.materials[f'[XFBIN] {xfbin_mat.name}']
+        rebuilt = {}
+        for obj in context.object.users_collection[0].objects:
+            if obj.type != 'MESH':
+                continue
+            name = obj.xfbin_mesh_data.xfbin_material
+            clump = getattr(getattr(obj.parent, 'parent', None), 'xfbin_clump_data', None)
+            legacy = getattr(clump, 'materials', None)
+            if legacy is None:
+                original = bpy.data.materials.get(name)
+                metadata = getattr(original, 'xfbin_material_data', None)
+                if metadata is None:
+                    continue
+                if name not in rebuilt:
+                    textures = metadata.NUTextures
+                    nodes = original.node_tree.nodes if original.node_tree else None
+                    if nodes and any(node.type == 'TEX_IMAGE' for node in nodes):
+                        for index, texture in enumerate(textures):
+                            node = nodes.get(f'Tex{index + 1}') or nodes.get(f'Texture_{index}')
+                            image = texture_image(texture)
+                            if node and node.type == 'TEX_IMAGE' and image:
+                                node.image = image
+                    elif nodes is None or all(node.type in {'BSDF_PRINCIPLED', 'OUTPUT_MATERIAL'} for node in nodes):
+                        rebuild_texture_nodes(original, textures)
+                    rebuilt[name] = original
             else:
-                xfbin_mat = parent.xfbin_clump_data.materials[o.xfbin_mesh_data.xfbin_material]
+                metadata = legacy.get(name)
+                if metadata is None:
+                    continue
+                textures = metadata.texture_groups[0].textures if metadata.texture_groups else ()
 
-                material = bpy.data.materials.new(f'[XFBIN] {xfbin_mat.name}')
-                material.use_nodes = True
-                material.blend_method = 'CLIP'
-                material.shadow_method = 'CLIP'
+            if name not in rebuilt:
+                rebuilt[name] = build_texture_preview(f'[XFBIN] {name}', textures)
+            if not obj.material_slots:
+                obj.data.materials.append(rebuilt[name])
+            obj.material_slots[0].material = rebuilt[name]
 
-                #remove node groups with the same name to prevent issues with min and max values of some nodes
-                if bpy.data.node_groups.get(xfbin_mat.name):
-                    bpy.data.node_groups.remove(bpy.data.node_groups.get(xfbin_mat.name))
-                
-
-                if xfbin_mat.texture_groups and xfbin_mat.texture_groups[0].textures:
-                    #texcount = len(xfbin_mat.texture_groups[0].textures)
-                    not_included = ['celshade', 'haching', 'haching1', 'haching2', 'haching_n', '1efc_pro_noise01']
-                    prev_index = 0
-                    for i in range(len(xfbin_mat.texture_groups[0].textures)):
-                        if i == 0:
-                            globals()[f'image_name_{i}'] = xfbin_mat.texture_groups[0].textures[i].texture
-                            globals()[f'uv_{i}'] = material.node_tree.nodes.new('ShaderNodeUVMap')
-                            globals()[f'uv_{i}'].uv_map = f'UV_{i}'
-                            globals()[f'tex_{i}'] = material.node_tree.nodes.new('ShaderNodeTexImage')
-                            globals()[f'tex_{i}'].name = f'Texture_{i}'
-                            globals()[f'tex_{i}'].image = bpy.data.images.get(globals()[f'image_name_{i}'])
-                            material.node_tree.links.new(globals()[f'uv_{i}'].outputs[0], globals()[f'tex_{i}'].inputs[0])
-                            pBSDF = material.node_tree.nodes.get('Principled BSDF')
-                            material.node_tree.links.new(globals()[f'tex_{i}'].outputs[0], pBSDF.inputs['Base Color'])
-                            material.node_tree.links.new(globals()[f'tex_{i}'].outputs[1], pBSDF.inputs['Alpha'])
-                            prev_index = i
-                            print(prev_index)
-                        if i > 0 and xfbin_mat.texture_groups[0].textures[i].texture_name not in not_included:
-                            globals()[f'image_name_{i}'] = xfbin_mat.texture_groups[0].textures[i].texture
-                            globals()[f'uv_{i}'] = material.node_tree.nodes.new('ShaderNodeUVMap')
-                            globals()[f'uv_{i}'].uv_map = f'UV_{i}'
-                            globals()[f'tex_{i}'] = material.node_tree.nodes.new('ShaderNodeTexImage')
-                            globals()[f'tex_{i}'].name = f'Texture_{i}'
-                            globals()[f'tex_{i}'].image = bpy.data.images.get(globals()[f'image_name_{i}'])
-                            globals()[f'mix_{i}'] = material.node_tree.nodes.new('ShaderNodeMixRGB')
-                            globals()[f'mix_{i}'].blend_type = 'MIX'
-                            globals()[f'mix_{i}'].inputs[0].default_value = 1
-                            material.node_tree.links.new(globals()[f'uv_{i}'].outputs[0], globals()[f'tex_{i}'].inputs[0])
-                            material.node_tree.links.new(globals()[f'tex_{i}'].outputs[1], globals()[f'mix_{i}'].inputs[0])
-                            material.node_tree.links.new(globals()[f'tex_{prev_index}'].outputs[0], globals()[f'mix_{i}'].inputs[1])
-                            material.node_tree.links.new(globals()[f'tex_{i}'].outputs[0], globals()[f'mix_{i}'].inputs[2])
-                            material.node_tree.links.new(globals()[f'mix_{i}'].outputs[0], pBSDF.inputs['Base Color'])
-                            prev_index += 1
-                            print(prev_index)
-                o.material_slots[0].material = material
-            
+        if not rebuilt:
+            self.report({'WARNING'}, "No XFBIN mesh materials found in the active object's collection")
+            return {'CANCELLED'}
         return {'FINISHED'}

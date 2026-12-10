@@ -34,7 +34,7 @@ from . Operators import (RemoveLOD, AddVertColors, RemoveVertColors,
     RemakeShaders, Create_bod1_f, ToDmgBody,ToRegularBody, RetargetStormAnim, RetargetAllStormAnims, CloneAnmObject,
     CorrectAnmNames)
 
-classes = (Panel_Main, Panel_Armature, Panel_misc, Panel_Swap,
+classes = (Panel_Main, Panel_Armature, Panel_Material, Panel_misc, Panel_Swap,
     RemoveLOD, ColProperty, AddVertColors, RemoveVertColors,PaintVertexColors,
     ApplyRestPose, RemoveCharCode, RenameBones, AddCharCode, StormIK, FixNames,
     ArmatureModifier, Swap_Character_Code,Replace_Mats, Duplicate_XFBIN_Mat,
@@ -43,24 +43,21 @@ classes = (Panel_Main, Panel_Armature, Panel_misc, Panel_Swap,
     RetargetAllStormAnims, CloneAnmObject, CorrectAnmNames)
 
 def get_col_armatures(self, object):
-    colprop = bpy.context.scene.col_prop
-    collection = bpy.data.collections.get(colprop.collections)
-    if collection is None:
-        return []
-    else:
-        return [ob for ob in collection.objects if ob.type == 'ARMATURE']
+    collection = bpy.data.collections.get(self.col_prop.collections)
+    return collection is not None and object.type == 'ARMATURE' and object.name in collection.objects
+
 
 def search_armature(self, object):
-    colprop = bpy.context.scene.col_prop
-    return object.type == 'ARMATURE' and object.name != colprop.armatures
+    return object.type == 'ARMATURE' and object.name != self.col_prop.armatures
+
 
 def main_poll(self, object):
-    
-    return object.type == 'ARMATURE' and object != bpy.context.scene.target_armature
+    return object.type == 'ARMATURE' and object != self.target_armature
+
 
 def target_poll(self, object):
-    armature_main = bpy.context.scene.main_armature
-    return object.type == 'ARMATURE' and object != armature_main
+    return object.type == 'ARMATURE' and object != self.main_armature
+
 
 def register():
     for c in classes:
@@ -76,13 +73,12 @@ def register():
     #ColProperty.bone_dict = bpy.props.CollectionProperty(type = BoneList)
 
 def unregister():
-    for c in classes:
-        bpy.utils.unregister_class(c)
-    del bpy.types.Scene.armaturelist
-    del bpy.types.Scene.main_armature
-    del bpy.types.Scene.target_armature
-    #del bpy.types.Scene.bone_index
-    del bpy.types.Scene.col_prop
     del bpy.types.Scene.retarget_prop
-    #del bpy.types.Scene.bone_dict_props
-    #del ColProperty.bone_dict
+    del bpy.types.Scene.col_prop
+    del bpy.types.Scene.bone_index
+    del bpy.types.Scene.target_armature
+    del bpy.types.Scene.main_armature
+    del bpy.types.Scene.armaturelist
+    del bpy.types.Scene.col_armatures
+    for cls in reversed(classes):
+        bpy.utils.unregister_class(cls)
